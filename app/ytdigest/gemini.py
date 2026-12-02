@@ -22,8 +22,19 @@ class GeminiError(RuntimeError):
     """带 HTTP 状态码的 Gemini 调用错误，便于上层按额度/负载分类处理。"""
 
     def __init__(self, status: int, message: str) -> None:
-        super().__init__(f"Gemini HTTP {status}: {message[:400]}")
+        super().__init__(f"Gemini HTTP {status}: {message[:2000]}")
         self.status = status
+        self.body = message
+
+
+def _quota_scope(body: str) -> str:
+    """区分 429 是日额度（PerDay）还是分钟级限流（PerMinute/TPM）。"""
+    text = body or ""
+    if "PerDay" in text or "per_day" in text.lower():
+        return "day"
+    if "PerMinute" in text or "per_minute" in text.lower():
+        return "minute"
+    return "unknown"
 
 SYSTEM_PROMPT = """你是一名资深中文财经与科技内容分析师，长期跟踪美股、港股、A 股、宏观与产业趋势。
 你的任务是把一条视频（可能是投资实盘、行业分析、访谈或科技解读）整理成结构化的中文深度摘要。
@@ -146,8 +157,10 @@ class Gemini:
             if m and m not in self.models:
                 self.models.append(m)
         self._fail_count: dict[str, int] = {m: 0 for m in self.models}
-        # 当天已确认额度耗尽的模型，启动时就跳过，不再白发请求
+        # 当天已确认日额度耗尽的模型，启动时就跳过，不再白发请求
         self._disabled: set[str] = set(disabled or ())
+        # 503 熔断只作用于本次任务，下一个小时的新进程会重新尝试
+        self._cooled: set[str] = set()
         # 视频直读请求的串行节流：两次请求之间至少间隔 video_interval 秒
         self._video_interval = max(0.0, float(video_interval))
         self._video_last = 0.0
@@ -259,8 +272,9 @@ class Gemini:
         """视频类请求统一走模型链与节流。"""
         last_err: Exception | None = None
         for model in self.models:
-            if model in self._disabled:
+            if model in self._disabled or model in self._cooled:
                 continue
+            rate_retries = 0
             while True:
                 try:
                     self._wait_video_slot()
@@ -269,18 +283,38 @@ class Gemini:
                     return result
                 except GeminiError as exc:
                     last_err = exc
-                    if exc.status in (429, 402, 404):
+                    if exc.status in (402, 404):
                         self._disabled.add(model)
                         logger.warning(
-                            "    %s 额度/权限不可用（HTTP %s），今日跳过", model, exc.status
+                            "    %s 权限不可用（HTTP %s），今日跳过", model, exc.status
                         )
                         break
+                    if exc.status == 429:
+                        scope = _quota_scope(exc.body)
+                        if scope == "day":
+                            self._disabled.add(model)
+                            logger.warning(
+                                "    %s 日额度用尽（HTTP 429），今日跳过", model
+                            )
+                            break
+                        rate_retries += 1
+                        if rate_retries > 2:
+                            logger.warning(
+                                "    %s 分钟级限流持续（HTTP 429），切换下一个模型", model
+                            )
+                            break
+                        logger.warning(
+                            "    %s 分钟级限流（HTTP 429，%s），稍后重试同模型（%d/2）",
+                            model, "TPM/RPM" if scope == "minute" else "类型未知",
+                            rate_retries,
+                        )
+                        continue
                     if exc.status == 503:
                         self._fail_count[model] += 1
                         if self._fail_count[model] >= self._video_503_threshold:
-                            self._disabled.add(model)
+                            self._cooled.add(model)
                             logger.warning(
-                                "    %s 连续 %d 次 503，今日跳过",
+                                "    %s 连续 %d 次 503，本次任务跳过（下轮再试）",
                                 model, self._fail_count[model],
                             )
                             break
@@ -438,7 +472,7 @@ class Gemini:
 
         last_err: Exception | None = None
         for model in self.models:
-            if model in self._disabled:
+            if model in self._disabled or model in self._cooled:
                 continue
             for attempt in range(2):
                 try:
@@ -447,20 +481,36 @@ class Gemini:
                     return result
                 except GeminiError as exc:
                     last_err = exc
-                    # 429/402/404：额度或权限明确不可用，立即熔断，不重试、不再白发请求
-                    if exc.status in (429, 402, 404):
+                    if exc.status in (402, 404):
                         self._disabled.add(model)
                         logger.warning(
-                            "    %s 额度/权限不可用（HTTP %s），今日跳过", model, exc.status
+                            "    %s 权限不可用（HTTP %s），今日跳过", model, exc.status
                         )
                         break
-                    # 503：临时高负载，连续 2 次才熔断
+                    # 429：日额度用尽才熔断；TPM/RPM 分钟级限流等待后重试
+                    if exc.status == 429:
+                        scope = _quota_scope(exc.body)
+                        if scope == "day":
+                            self._disabled.add(model)
+                            logger.warning(
+                                "    %s 日额度用尽（HTTP 429），今日跳过", model
+                            )
+                            break
+                        logger.warning(
+                            "    %s 分钟级限流（HTTP 429，%s），等待 60 秒后重试",
+                            model, "TPM/RPM" if scope == "minute" else "类型未知",
+                        )
+                        if attempt == 0:
+                            time.sleep(60)
+                            continue
+                        break
+                    # 503：临时高负载，连续多次才熔断本次任务
                     if exc.status == 503:
                         self._fail_count[model] += 1
                         if self._fail_count[model] >= self._text_503_threshold:
-                            self._disabled.add(model)
+                            self._cooled.add(model)
                             logger.warning(
-                                "    %s 连续 %d 次 503，今日跳过",
+                                "    %s 连续 %d 次 503，本次任务跳过（下轮再试）",
                                 model, self._fail_count[model],
                             )
                         else:
