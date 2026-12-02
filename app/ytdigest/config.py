@@ -70,6 +70,9 @@ DEFAULTS: dict[str, Any] = {
     "video_summary_max_minutes": 120,
     # 视频直读请求之间的最小间隔（秒），避免 5 万 token 级别的请求撞 TPM
     "video_request_interval_seconds": 60,
+    # 超长视频分段直读：每段分钟数与最多段数
+    "long_video_segment_minutes": 30,
+    "long_video_max_segments": 8,
     # 503 熔断阈值：连续 503 达到该次数后当日跳过该模型（429/402/404 仍首次即熔断）
     "text_503_threshold": 3,
     "video_503_threshold": 3,
@@ -111,6 +114,8 @@ ENV_MAP: list[tuple[str, str, Any]] = [
     ("ENABLE_VIDEO_SUMMARY", "enable_video_summary", _as_bool),
     ("VIDEO_SUMMARY_MAX_MINUTES", "video_summary_max_minutes", int),
     ("VIDEO_REQUEST_INTERVAL_SECONDS", "video_request_interval_seconds", int),
+    ("LONG_VIDEO_SEGMENT_MINUTES", "long_video_segment_minutes", int),
+    ("LONG_VIDEO_MAX_SEGMENTS", "long_video_max_segments", int),
     ("TEXT_503_THRESHOLD", "text_503_threshold", int),
     ("VIDEO_503_THRESHOLD", "video_503_threshold", int),
 ]

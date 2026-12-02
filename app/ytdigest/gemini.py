@@ -106,6 +106,18 @@ VIDEO_TEMPLATE = """请观看以下 YouTube 视频并按要求总结。
 要求：直接基于视频的画面与语音内容总结，保留具体数字、点位、百分比与时间戳；无法确认的信息请如实说明，不要编造。
 """
 
+SEGMENT_TEMPLATE = """这是长视频《{title}》的第 {index}/{total} 段（约第 {start}–{end} 分钟）。
+请只提取这一段内的关键信息，用结构化要点输出：
+1. 核心观点（每条带具体数字或结论）
+2. 实盘操作/持仓变动（标的、方向、数量、金额、点位）
+3. 关键数据、百分比、时间戳
+4. 对市场/板块/个股的判断
+保留所有具体数字，不要评价，不要编造；本段未提及的内容写"本段未提及"。
+"""
+
+UPLOAD_ENDPOINT = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+FILES_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/{name}"
+
 
 def _strip_fences(text: str) -> str:
     text = text.strip()
@@ -200,13 +212,18 @@ class Gemini:
     def _call_video(self, model: str, prompt: str, video_url: str,
                     max_tokens: int = 8192) -> str:
         """把 YouTube 链接直接作为视频输入，让模型观看后总结。"""
+        return self._call_video_parts(
+            model,
+            [{"file_data": {"file_uri": video_url}}, {"text": prompt}],
+            max_tokens,
+        )
+
+    def _call_video_parts(self, model: str, parts: list[dict[str, Any]],
+                          max_tokens: int = 8192) -> str:
         url = ENDPOINT.format(model=model)
         body = {
             "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [
-                {"file_data": {"file_uri": video_url}},
-                {"text": prompt},
-            ]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {
                 "temperature": 0.4,
                 "topP": 0.9,
@@ -217,7 +234,7 @@ class Gemini:
             url,
             params={"key": self.api_key},
             json=body,
-            timeout=180,
+            timeout=300,
             headers={"Content-Type": "application/json"},
         )
         if resp.status_code != 200:
@@ -226,10 +243,10 @@ class Gemini:
         candidates = data.get("candidates") or []
         if not candidates:
             raise GeminiError(0, f"无候选结果: {json.dumps(data)[:400]}")
-        parts = candidates[0].get("content", {}).get("parts", [])
+        parts_out = candidates[0].get("content", {}).get("parts", [])
         texts = [
             p.get("text", "")
-            for p in parts
+            for p in parts_out
             if isinstance(p, dict) and not p.get("thought") and p.get("text")
         ]
         text = "\n".join(texts).strip()
@@ -237,22 +254,16 @@ class Gemini:
             raise GeminiError(0, "视频摘要返回空内容")
         return _strip_fences(text)
 
-    def summarize_video(self, meta: dict[str, Any], video_url: str) -> str:
-        """无字幕视频走这里：按模型顺序让 Gemini 直接看视频，全部失败由上层退回标题+简介。"""
-        prompt = VIDEO_TEMPLATE.format(
-            title=meta.get("title", ""),
-            channel=meta.get("channel", ""),
-            duration=meta.get("duration_text", ""),
-            published=meta.get("published_text", ""),
-            url=video_url,
-        )
+    def _video_generate(self, parts: list[dict[str, Any]],
+                        max_tokens: int = 8192) -> str:
+        """视频类请求统一走模型链与节流。"""
         last_err: Exception | None = None
         for model in self.models:
             if model in self._disabled:
                 continue
             try:
                 self._wait_video_slot()
-                result = self._call_video(model, prompt, video_url)
+                result = self._call_video_parts(model, parts, max_tokens)
                 logger.info("    Gemini 视频直读使用 %s（%d 字）", model, len(result))
                 return result
             except GeminiError as exc:
@@ -279,6 +290,117 @@ class Gemini:
                     continue
                 raise
         raise RuntimeError(f"视频直读失败（已尝试 {self.models}）: {last_err}")
+
+    def summarize_video(self, meta: dict[str, Any], video_url: str) -> str:
+        """无字幕视频走这里：按模型顺序让 Gemini 直接看视频，全部失败由上层退回标题+简介。"""
+        prompt = VIDEO_TEMPLATE.format(
+            title=meta.get("title", ""),
+            channel=meta.get("channel", ""),
+            duration=meta.get("duration_text", ""),
+            published=meta.get("published_text", ""),
+            url=video_url,
+        )
+        return self._video_generate(
+            [{"file_data": {"file_uri": video_url}}, {"text": prompt}]
+        )
+
+    def _upload_file(self, path: Any, mime: str = "video/mp4") -> tuple[str, str]:
+        """上传到 Gemini Files API，返回 (file_uri, file_name)。"""
+        size = path.stat().st_size
+        start = requests.post(
+            UPLOAD_ENDPOINT,
+            params={"key": self.api_key},
+            headers={
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": str(size),
+                "X-Goog-Upload-Header-Content-Type": mime,
+            },
+            json={"file": {"display_name": path.name}},
+            timeout=60,
+        )
+        if start.status_code != 200:
+            raise GeminiError(start.status_code, start.text)
+        upload_url = start.headers.get("X-Goog-Upload-URL") or start.headers.get("x-goog-upload-url")
+        if not upload_url:
+            raise RuntimeError("上传初始化失败：缺少 upload URL")
+        with path.open("rb") as fh:
+            data = fh.read()
+        resp = requests.post(
+            upload_url,
+            headers={
+                "Content-Length": str(size),
+                "X-Goog-Upload-Offset": "0",
+                "X-Goog-Upload-Command": "upload, finalize",
+            },
+            data=data,
+            timeout=900,
+        )
+        if resp.status_code != 200:
+            raise GeminiError(resp.status_code, resp.text)
+        info = (resp.json() or {}).get("file", {})
+        uri, name = info.get("uri"), info.get("name")
+        if not uri or not name:
+            raise RuntimeError("上传返回缺少 file uri/name")
+        # 等待文件处理完成
+        for _ in range(60):
+            if str(info.get("state", "")).upper() == "ACTIVE":
+                break
+            time.sleep(3)
+            probe = requests.get(
+                FILES_ENDPOINT.format(name=name),
+                params={"key": self.api_key},
+                timeout=60,
+            )
+            if probe.status_code != 200:
+                break
+            info = probe.json()
+            uri = info.get("uri", uri)
+        return uri, name
+
+    def _delete_file(self, name: str) -> None:
+        try:
+            requests.delete(
+                FILES_ENDPOINT.format(name=name),
+                params={"key": self.api_key},
+                timeout=30,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def summarize_long_video(
+        self,
+        meta: dict[str, Any],
+        segments: list[Any],
+        segment_minutes: int = 30,
+    ) -> str:
+        """超长视频：逐段上传直读，再把分段摘要合并成完整五节摘要。"""
+        total = len(segments)
+        parts: list[str] = []
+        for i, seg in enumerate(segments, 1):
+            uri, name = self._upload_file(seg)
+            try:
+                prompt = SEGMENT_TEMPLATE.format(
+                    title=meta.get("title", ""),
+                    index=i,
+                    total=total,
+                    start=(i - 1) * segment_minutes,
+                    end=i * segment_minutes,
+                )
+                result = self._video_generate(
+                    [
+                        {"file_data": {"file_uri": uri, "mime_type": "video/mp4"}},
+                        {"text": prompt},
+                    ],
+                    max_tokens=4096,
+                )
+                parts.append(f"【第 {i}/{total} 段】\n{result}")
+                logger.info("    第 %d/%d 段完成（%d 字）", i, total, len(result))
+            finally:
+                self._delete_file(name)
+        merged = "\n\n".join(parts)
+        logger.info("    分段摘要合并 %d 字，生成最终摘要", len(merged))
+        return self.summarize(meta, merged, max_chars=max(len(merged), 1))
 
     def summarize(self, meta: dict[str, Any], subtitle: str | None,
                   max_chars: int = 60000) -> str:

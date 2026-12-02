@@ -170,7 +170,9 @@ docker compose run --rm digest python run.py --days 7
 | `RUN_ON_START` | false | 容器启动立即跑一次 |
 | `YOUTUBE_PROXY` | 空 | 抓字幕用的代理（见下节） |
 | `ENABLE_VIDEO_SUMMARY` | true | 无字幕时是否让 Gemini 直接读视频 |
-| `VIDEO_SUMMARY_MAX_MINUTES` | 120 | 超过该时长的视频不做直读 |
+| `VIDEO_SUMMARY_MAX_MINUTES` | 120 | 不超过该时长的视频走链接直读；更长的走分段直读 |
+| `LONG_VIDEO_SEGMENT_MINUTES` | 30 | 超长视频分段直读时每段的分钟数 |
+| `LONG_VIDEO_MAX_SEGMENTS` | 8 | 超长视频最多处理多少段（默认 8×30=4 小时） |
 | `VIDEO_REQUEST_INTERVAL_SECONDS` | 60 | 视频直读请求之间的最小间隔 |
 | `TEXT_503_THRESHOLD` | 3 | 文本请求连续 503 次数达到后熔断 |
 | `VIDEO_503_THRESHOLD` | 3 | 视频请求连续 503 次数达到后熔断 |
@@ -235,7 +237,10 @@ YouTube 会直接拒绝云厂商 IP（AWS / GCP / Azure）的字幕请求，表�
 
 - 视频直读请求**串行执行**，两次之间至少间隔 `VIDEO_REQUEST_INTERVAL_SECONDS`（默认 60 秒），避免 5 万 token 级别的请求撞 TPM
 - 字幕请求不受该间隔限制，但整体仍是单线程串行，不会并发
-- 超过 `VIDEO_SUMMARY_MAX_MINUTES`（默认 120 分钟）的视频直接退回标题+简介
+- 时长不超过 `VIDEO_SUMMARY_MAX_MINUTES`（默认 120 分钟）的视频，直接把 YouTube 链接交给模型
+- 更长的视频自动走**分段直读**：yt-dlp 下载 480p 视频 → ffmpeg 按 `LONG_VIDEO_SEGMENT_MINUTES`（默认 30 分钟）切段 → 每段上传 Gemini Files API 逐段总结 → 合并成分段要点后再生成完整五节摘要；处理完即删除本地分段文件
+- 分段上限 `LONG_VIDEO_MAX_SEGMENTS`（默认 8 段，即 4 小时）；更长的视频只总结前 N 段，并在摘要顶部注明未覆盖的时长
+- 分段直读失败（下载/上传/模型额度）→ 退回标题+简介，并在邮件顶部失败区列出原因
 - 邮件里这类卡片会带「视频直读」标签
 - 实测参考：9 分钟无字幕视频约 10 秒、5.2 万 token，内容质量优于本地语音转写
 - 关闭：`ENABLE_VIDEO_SUMMARY=false`

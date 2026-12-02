@@ -18,11 +18,12 @@ from .config import (
     today_label,
 )
 from .gemini import Gemini
+from .longvideo import download_and_split
 from .mailer import Mailer
 from .render import render_email, render_plain
 from .rss import fetch_channel_rss
 from .store import already_sent, load_quota, mark_sent, prune, save_quota
-from .subtitles import fetch_subtitles, subtitle_available
+from .subtitles import _detect_proxy, fetch_subtitles, subtitle_available
 from .youtube import TokenManager, YouTube, parse_duration_seconds, parse_rfc3339
 
 
@@ -301,13 +302,49 @@ def run(
                             "will_retry": False,
                         })
                 else:
-                    logger.info("    视频较长（%s），跳过直读", meta["duration_text"])
-                    issues.append({
-                        **meta,
-                        "reason": f"视频过长（{meta['duration_text']}），跳过直读",
-                        "degraded": True,
-                        "will_retry": False,
-                    })
+                    seg_minutes = max(5, int(cfg.get("long_video_segment_minutes", 30)))
+                    max_segs = max(1, int(cfg.get("long_video_max_segments", 8)))
+                    logger.info(
+                        "    视频较长（%s），改走分段直读：每段 %d 分钟，最多 %d 段…",
+                        meta["duration_text"], seg_minutes, max_segs,
+                    )
+                    try:
+                        segments, duration_sec = download_and_split(
+                            meta["url"],
+                            WORK_DIR,
+                            segment_minutes=seg_minutes,
+                            max_segments=max_segs,
+                            proxy=_detect_proxy(),
+                        )
+                        try:
+                            summary_html = gemini.summarize_long_video(
+                                meta, segments, seg_minutes
+                            )
+                        finally:
+                            for seg in segments:
+                                seg.unlink(missing_ok=True)
+                        covered = len(segments) * seg_minutes * 60
+                        if duration_sec and duration_sec > covered:
+                            summary_html = (
+                                '<p class="vg-tldr"><strong>说明：</strong>'
+                                f"视频总长约 {fmt_duration(duration_sec)}，本次分段处理了前 "
+                                f"{len(segments)} 段（约 {len(segments) * seg_minutes} 分钟），"
+                                "其余部分未纳入。</p>"
+                            ) + summary_html
+                        processed.append(
+                            {**item, "summary_html": summary_html, "video_read": True}
+                        )
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("    分段直读失败：%s，退回标题+简介", exc)
+                        for leftover in WORK_DIR.glob("seg-*.mp4"):
+                            leftover.unlink(missing_ok=True)
+                        issues.append({
+                            **meta,
+                            "reason": f"分段直读失败（{str(exc)[:80]}），已降级",
+                            "degraded": True,
+                            "will_retry": False,
+                        })
 
             if not subtitle:
                 missing_subs += 1
@@ -321,12 +358,14 @@ def run(
                     })
                 elif sub_status == "none":
                     logger.info("    无字幕，改用标题+简介")
-                    issues.append({
-                        **meta,
-                        "reason": "无字幕且未启用视频直读，已降级",
-                        "degraded": True,
-                        "will_retry": False,
-                    })
+                    # 直读启用时，上面的直读/分段分支已经记录过失败原因，避免重复列出
+                    if not cfg.get("enable_video_summary", True):
+                        issues.append({
+                            **meta,
+                            "reason": "无字幕且未启用视频直读，已降级",
+                            "degraded": True,
+                            "will_retry": False,
+                        })
 
             try:
                 summary_html = gemini.summarize(meta, subtitle, cfg["subtitle_max_chars"])
