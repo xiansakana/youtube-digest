@@ -464,6 +464,9 @@ def _send(env, cfg, html, plain, count, logger, dry_run, suffix: str = "") -> No
         env.get("SMTP_HOST", "smtp.gmail.com"),
         int(env.get("SMTP_PORT", "587")),
     )
-    subject = f"YouTube 每日摘要 {today_label()}（{count} 条新视频）{suffix}".strip()
+    subject = (
+        f"YouTube 每日摘要 {today_label()} {now_cst().strftime('%H:%M')}"
+        f"（{count} 条新视频）{suffix}"
+    ).strip()
     mailer.send(recipients, subject, html, plain)
     logger.info("邮件已发送至 %s%s", ", ".join(recipients), suffix and f" {suffix}")
