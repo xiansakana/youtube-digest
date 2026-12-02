@@ -261,34 +261,35 @@ class Gemini:
         for model in self.models:
             if model in self._disabled:
                 continue
-            try:
-                self._wait_video_slot()
-                result = self._call_video_parts(model, parts, max_tokens)
-                logger.info("    Gemini 视频直读使用 %s（%d 字）", model, len(result))
-                return result
-            except GeminiError as exc:
-                last_err = exc
-                if exc.status in (429, 402, 404):
-                    self._disabled.add(model)
-                    logger.warning(
-                        "    %s 额度/权限不可用（HTTP %s），今日跳过", model, exc.status
-                    )
-                    continue
-                if exc.status == 503:
-                    self._fail_count[model] += 1
-                    if self._fail_count[model] >= self._video_503_threshold:
+            while True:
+                try:
+                    self._wait_video_slot()
+                    result = self._call_video_parts(model, parts, max_tokens)
+                    logger.info("    Gemini 视频直读使用 %s（%d 字）", model, len(result))
+                    return result
+                except GeminiError as exc:
+                    last_err = exc
+                    if exc.status in (429, 402, 404):
                         self._disabled.add(model)
                         logger.warning(
-                            "    %s 连续 %d 次 503，今日跳过",
-                            model, self._fail_count[model],
+                            "    %s 额度/权限不可用（HTTP %s），今日跳过", model, exc.status
                         )
-                    else:
+                        break
+                    if exc.status == 503:
+                        self._fail_count[model] += 1
+                        if self._fail_count[model] >= self._video_503_threshold:
+                            self._disabled.add(model)
+                            logger.warning(
+                                "    %s 连续 %d 次 503，今日跳过",
+                                model, self._fail_count[model],
+                            )
+                            break
                         logger.warning(
-                            "    %s 503（%d/%d），切换下一个模型",
+                            "    %s 503（%d/%d），稍后重试同模型",
                             model, self._fail_count[model], self._video_503_threshold,
                         )
-                    continue
-                raise
+                        continue
+                    raise
         raise RuntimeError(f"视频直读失败（已尝试 {self.models}）: {last_err}")
 
     def summarize_video(self, meta: dict[str, Any], video_url: str) -> str:
@@ -377,9 +378,11 @@ class Gemini:
         """超长视频：逐段上传直读，再把分段摘要合并成完整五节摘要。"""
         total = len(segments)
         parts: list[str] = []
+        failed = 0
         for i, seg in enumerate(segments, 1):
-            uri, name = self._upload_file(seg)
+            name: str | None = None
             try:
+                uri, name = self._upload_file(seg)
                 prompt = SEGMENT_TEMPLATE.format(
                     title=meta.get("title", ""),
                     index=i,
@@ -396,9 +399,21 @@ class Gemini:
                 )
                 parts.append(f"【第 {i}/{total} 段】\n{result}")
                 logger.info("    第 %d/%d 段完成（%d 字）", i, total, len(result))
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                logger.warning("    第 %d/%d 段读取失败（%s），跳过该段", i, total, exc)
+                parts.append(f"【第 {i}/{total} 段】本段读取失败，内容缺失。")
             finally:
-                self._delete_file(name)
+                if name:
+                    self._delete_file(name)
+        if failed == total:
+            raise RuntimeError(f"全部分段直读失败（{total} 段）")
         merged = "\n\n".join(parts)
+        if failed:
+            merged = (
+                f"（注意：本视频 {total} 段中有 {failed} 段读取失败，摘要缺少对应内容）\n\n"
+                + merged
+            )
         logger.info("    分段摘要合并 %d 字，生成最终摘要", len(merged))
         return self.summarize(meta, merged, max_chars=max(len(merged), 1))
 

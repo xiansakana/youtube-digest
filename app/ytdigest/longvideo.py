@@ -5,8 +5,6 @@ import logging
 import subprocess
 from pathlib import Path
 
-import yt_dlp
-
 logger = logging.getLogger("ytdigest")
 
 
@@ -19,6 +17,8 @@ def download_and_split(
     height: int = 480,
 ) -> tuple[list[Path], int]:
     """下载视频并切段，返回 (分段文件列表, 视频总秒数)。"""
+    import yt_dlp  # 延迟导入：未安装 yt-dlp 时不影响其余功能
+
     work_dir.mkdir(parents=True, exist_ok=True)
     opts = {
         "outtmpl": str(work_dir / "long-%(id)s.%(ext)s"),

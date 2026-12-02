@@ -77,6 +77,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="不发信、不写去重，只生成预览")
     parser.add_argument("--limit", type=int, default=None, help="最多处理多少条")
     parser.add_argument("--channel", default=None, help="只处理标题或 ID 匹配的频道")
+    parser.add_argument("--ids", default=None, help="只处理指定视频 ID（逗号分隔，忽略窗口与去重）")
     parser.add_argument("--days", type=int, default=None, help="回溯天数（覆盖默认 24h 窗口）")
     parser.add_argument("--ignore-window", action="store_true", help="忽略时间窗口")
     parser.add_argument("--force", action="store_true", help="忽略去重记录，重新处理")
@@ -95,6 +96,7 @@ def main() -> int:
         ignore_window=args.ignore_window,
         force=args.force,
         no_subtitles=args.no_subtitles,
+        ids=args.ids,
     )
 
 

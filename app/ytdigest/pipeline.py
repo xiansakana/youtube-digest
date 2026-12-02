@@ -195,10 +195,18 @@ def run(
     ignore_window: bool = False,
     force: bool = False,
     no_subtitles: bool = False,
+    ids: str | None = None,
 ) -> int:
     logger = setup_logging()
     cfg = load_config()
     env = load_env()
+    # 指定视频 ID 时用于人工重发/测试：绕过窗口与去重
+    wanted_ids: set[str] = set()
+    if ids:
+        wanted_ids = {x.strip() for x in ids.replace(";", ",").split(",") if x.strip()}
+        force = True
+        days = max(days or 0, 14)  # 保证指定视频落在采集窗口内
+        logger.info("指定视频 ID 重跑：%s", ", ".join(sorted(wanted_ids)))
     # 把 .env 里的可选配置（如 YTDIGEST_YTDLP_PROXY）注入进程环境，供字幕模块读取
     for key, value in env.items():
         os.environ.setdefault(key, value)
@@ -232,6 +240,12 @@ def run(
     items = build_items(
         yt, found, cfg, logger, window_start, ignore_window=ignore_window, force=force
     )
+
+    if wanted_ids:
+        items = [it for it in items if it["video_id"] in wanted_ids]
+        missing = wanted_ids - {it["video_id"] for it in items}
+        if missing:
+            logger.warning("指定视频未找到：%s", ", ".join(sorted(missing)))
 
     if limit:
         items = items[:limit]
