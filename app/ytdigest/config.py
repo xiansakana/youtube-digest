@@ -11,14 +11,30 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(os.environ.get("YTDIGEST_HOME", "/data")).resolve()
+SECRETS_DIR = BASE_DIR / "secrets"
 CONFIG_PATH = BASE_DIR / "config.json"
-TOKEN_PATH = Path(os.environ.get("YTDIGEST_TOKEN", str(BASE_DIR / "token.json")))
-ENV_PATH = BASE_DIR / ".env"
+
+
+def _resolve_secret(name: str, env_key: str | None = None) -> Path:
+    """优先环境变量，其次 BASE_DIR/<name>，最后兼容旧的 secrets/<name>。"""
+    if env_key and os.environ.get(env_key):
+        return Path(os.environ[env_key])
+    primary = BASE_DIR / name
+    if primary.exists():
+        return primary
+    legacy = SECRETS_DIR / name
+    if legacy.exists():
+        return legacy
+    return primary
+
+
+TOKEN_PATH = _resolve_secret("token.json", "YTDIGEST_TOKEN")
+ENV_PATH = _resolve_secret(".env")
+COOKIES_PATH = _resolve_secret("cookies.txt", "YOUTUBE_COOKIES")
 STATE_DIR = BASE_DIR / "state"
 SENT_PATH = STATE_DIR / "sent.json"
 LOG_DIR = BASE_DIR / "logs"
 WORK_DIR = BASE_DIR / "work"
-COOKIES_PATH = Path(os.environ.get("YOUTUBE_COOKIES", str(BASE_DIR / "cookies.txt")))
 
 CST = timezone(timedelta(hours=8))
 
